@@ -135,3 +135,59 @@ representative of S3, but request counts are.
 * **Costs:** the index is 42 MB instead of 22 MB (raw data is 491 MB), the
   build took 12.1 s instead of 7.3 s, and each probed partition is about 1.85x
   larger.
+
+### Phase 2: λ sweep (`sim_soar.py --lam`, `e2e_soar.py --soar-lambda`)
+
+λ weights the SOAR penalty on a secondary residual parallel to the primary
+one; λ = 0 is plain nearest-2 spilling. The end-to-end run uses the same setup
+as above (IVF_PQ, 1,024 partitions, PQ16, k=10, refine factor 10, 500
+queries) with a pylance built from commit 3a91707d4. The L2 spill rule has not
+changed since that commit.
+
+End-to-end recall@10:
+
+| nprobes | single | λ=0 | λ=0.5 | λ=1 | λ=2 | λ=4 | rebuild gap (pts) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 | 0.485 | 0.618 | **0.638** | 0.637 | 0.600 | 0.569 | 1.4 |
+| 4 | 0.645 | 0.756 | 0.784 | **0.794** | 0.768 | 0.748 | 0.8 |
+| 8 | 0.789 | 0.880 | 0.896 | **0.904** | 0.894 | 0.869 | 0.7 |
+| 16 | 0.890 | 0.950 | 0.957 | **0.958** | 0.952 | 0.943 | 0.1 |
+| 32 | 0.953 | 0.976 | **0.982** | 0.977 | 0.976 | 0.973 | 0.2 |
+
+"Rebuild gap" is the difference in points between two independent λ=1 builds; k-means
+is unseeded, so every build trains different centroids. For the single index
+the gap was up to 1.7 points at 2 probes.
+
+Partition KiB read per query at 16 probes falls as λ grows (676, 662, 646,
+629, 607 for λ = 0 to 4): a larger λ sends copies further from the query's
+neighbourhood. Request counts are the same for every λ.
+
+Partition-recall ceiling from the simulation (1,000 queries):
+
+| nprobes | λ=0 | λ=0.25 | λ=0.5 | λ=1 | λ=1.5 | λ=2 | λ=4 | λ=8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 | 0.651 | 0.665 | **0.668** | 0.660 | 0.652 | 0.645 | 0.626 | 0.611 |
+| 8 | 0.904 | 0.917 | 0.923 | **0.924** | 0.922 | 0.920 | 0.914 | 0.908 |
+| 16 | 0.967 | 0.972 | 0.976 | **0.977** | **0.977** | 0.976 | 0.974 | 0.973 |
+| 32 | 0.992 | 0.994 | 0.995 | 0.996 | 0.996 | **0.997** | 0.996 | 0.996 |
+
+What this shows:
+
+* **λ = 0.5 to 1 is the best range**, and within it the differences are inside
+  the rebuild gap. λ = 1 stays the default.
+* **Some orthogonality matters:** nearest-2 (λ = 0) trails λ = 0.5 to 1 by 3.8
+  points at 4 probes and 2.4 at 8, well outside the rebuild gap. At 2 probes
+  the deficit (2.0) is only just outside it.
+* **Too much hurts more end to end than the ceiling suggests.** At 16 probes
+  the simulation puts λ = 4 only 0.3 points below λ = 1, but end to end it is
+  1.6 points below. The copy's mean squared residual grows from 1.11× the
+  primary's at λ = 0 to 1.16× at λ = 1 and 1.26× at λ = 4, so its PQ code is
+  coarser. That fits the gap but has not been isolated.
+* **No single λ wins at every probe count.** In the simulation the best value
+  moves from 0.25 to 0.5 at 1 to 2 probes up to 1 to 1.5 at 8 to 16. End to end,
+  λ = 0.5 is level with λ = 1 at 2 and 16 probes, 1 point behind at 4 and 8,
+  and 0.5 ahead at 32.
+* The simulator scores only the 16 nearest centroids as secondaries; Lance
+  scans all of them. A 64-centroid shortlist gives the same recall within
+  0.001, so the shortcut does not bias the simulation. It also suggests a
+  cheaper build: scanning only the nearest few dozen centroids should be enough.

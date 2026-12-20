@@ -113,7 +113,13 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--partitions", type=int, default=1024)
     parser.add_argument("--sub-vectors", type=int, default=16)
-    parser.add_argument("--soar-lambda", type=float, default=1.0)
+    parser.add_argument(
+        "--soar-lambda",
+        type=float,
+        nargs="+",
+        default=[1.0],
+        help="one SOAR index is built per value; 0 is nearest-2 spilling",
+    )
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--refine", type=int, default=None)
     parser.add_argument("--queries", type=int, default=500)
@@ -129,8 +135,10 @@ def main() -> None:
         truth = np.asarray(f["neighbors"][: args.queries])
     table = to_table(train)
     args.out.mkdir(parents=True, exist_ok=True)
-    variants = {"single": None, f"soar{args.soar_lambda:g}": args.soar_lambda}
+    variants: dict[str, float | None] = {"single": None}
+    variants.update({f"soar{lam:g}": lam for lam in args.soar_lambda})
     for name, soar in variants.items():
+        # Existing indices are kept, so a sweep can add values to an earlier run.
         build(table, args.out / f"{name}.lance", args.partitions, args.sub_vectors, soar)
 
     print(f"k={args.k} refine_factor={args.refine}")
