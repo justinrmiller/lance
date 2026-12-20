@@ -21,7 +21,14 @@ import lance
 import numpy as np
 import pyarrow as pa
 
-METRIC_PATTERN = re.compile(r"\b(iops|requests|bytes_read)=(\d+)")
+METRIC_PATTERN = re.compile(
+    r"\b(iops|requests|bytes_read|partitions_searched)=([\d.]+)(?: ([KMGB]))?"
+)
+SUFFIX = {None: 1.0, "K": 1e3, "M": 1e6, "G": 1e9, "B": 1e9}
+# Plan nodes whose I/O is reported separately: probed index partitions, and
+# the raw vectors the refine step reads. Everything else (index open, final
+# column take) is reported only in the total.
+STAGES = {"ann": "ANNSubIndex", "refine": "projection=[vector]"}
 
 
 def build(
@@ -44,11 +51,20 @@ def build(
     print(f"built {uri.name} in {time.perf_counter() - start:.1f}s")
 
 
-def io_totals(plan: str) -> dict[str, int]:
-    """Sum the I/O counters of every node in an ``analyze_plan`` rendering."""
-    totals = {"iops": 0, "requests": 0, "bytes_read": 0}
-    for name, value in METRIC_PATTERN.findall(plan):
-        totals[name] += int(value)
+def io_totals(plan: str) -> dict[str, float]:
+    """I/O counters of an ``analyze_plan`` rendering, per stage and in total.
+
+    Keys are ``<stage>_<metric>`` for the stages in ``STAGES`` and
+    ``total_<metric>`` for the sum over every node.
+    """
+    totals: dict[str, float] = {}
+    for line in plan.splitlines():
+        stages = ["total"] + [s for s, marker in STAGES.items() if marker in line]
+        for name, value, suffix in METRIC_PATTERN.findall(line):
+            amount = float(value) * SUFFIX[suffix or None]
+            for stage in stages:
+                key = f"{stage}_{name}"
+                totals[key] = totals.get(key, 0.0) + amount
     return totals
 
 
@@ -75,14 +91,14 @@ def evaluate(
         ids = table["id"].to_numpy()
         assert len(set(ids.tolist())) == len(ids), "duplicate rows in a result"
         hits += len(set(ids.tolist()) & set(t[:k].tolist()))
-    io: dict[str, list[int]] = {"iops": [], "requests": [], "bytes_read": []}
+    io: dict[str, list[float]] = {}
     for q in queries[:io_queries]:
         nearest = {"column": "vector", "q": q, "k": k, "nprobes": nprobes}
         if refine:
             nearest["refine_factor"] = refine
         plan = ds.scanner(nearest=nearest, columns=["id"]).analyze_plan()
         for name, value in io_totals(plan).items():
-            io[name].append(value)
+            io.setdefault(name, []).append(value)
     return {
         "recall": hits / (k * len(queries)),
         "p50_ms": statistics.median(latencies) * 1e3,
@@ -117,9 +133,11 @@ def main() -> None:
     for name, soar in variants.items():
         build(table, args.out / f"{name}.lance", args.partitions, args.sub_vectors, soar)
 
+    print(f"k={args.k} refine_factor={args.refine}")
     print(
         f"{'index':10} {'nprobes':>7} {'recall':>7} {'p50 ms':>7} "
-        f"{'iops':>8} {'requests':>8} {'MiB read':>9}"
+        f"{'ann req':>8} {'ann KiB':>8} {'ref iops':>8} {'ref req':>8} "
+        f"{'tot req':>8} {'tot KiB':>8}"
     )
     for nprobes in args.nprobes:
         for name in variants:
@@ -134,7 +152,9 @@ def main() -> None:
             )
             print(
                 f"{name:10} {nprobes:7d} {r['recall']:7.4f} {r['p50_ms']:7.2f} "
-                f"{r['iops']:8.0f} {r['requests']:8.0f} {r['bytes_read'] / 2**20:9.2f}"
+                f"{r.get('ann_requests', 0):8.1f} {r.get('ann_bytes_read', 0) / 1024:8.0f} "
+                f"{r.get('refine_iops', 0):8.1f} {r.get('refine_requests', 0):8.1f} "
+                f"{r.get('total_requests', 0):8.1f} {r.get('total_bytes_read', 0) / 1024:8.0f}"
             )
 
 

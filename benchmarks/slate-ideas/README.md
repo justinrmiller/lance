@@ -108,3 +108,30 @@ What this shows:
   orthogonality term in SOAR is what makes spilling worth it.
 * These are recall ceilings before quantization and refine. End-to-end recall
   also needs de-duplication of row ids across probed partitions.
+
+### Phase 2 end-to-end: SOAR prototype in Lance (`e2e_soar.py`)
+
+This uses a pylance built from this branch. Setup: SIFT-1M, IVF_PQ with 1024
+partitions and PQ16, k=10, refine_factor=10, 500 queries for recall and
+latency, 50 queries for I/O from `analyze_plan`, and the index cache disabled
+so every query reads its partitions. It runs on local disk, so latency is not
+representative of S3, but request counts are.
+
+| Index | nprobes | Recall@10 | Partition requests | Partition KiB | Total requests | p50 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| single | 16 | 0.890 | 16 | 353 | 27.5 | 7.1 |
+| single | 32 | 0.953 | 32 | 702 | 43.5 | 8.2 |
+| SOAR λ=1 | 8 | 0.904 | 8 | 325 | 19.4 | 6.7 |
+| SOAR λ=1 | 16 | **0.958** | **16** | **646** | **27.5** | 7.6 |
+
+* **SOAR matches the simulation:** at 16 probes it beats single assignment at
+  32 (0.958 vs 0.953) with half the partition requests, 8% fewer partition
+  bytes and 37% fewer total requests per query. The same holds at 8 vs 16
+  probes (0.904 vs 0.890).
+* **Same probes, higher recall:** at equal nprobes, SOAR adds 2-15 points
+  (e.g. 0.794 vs 0.645 at 4 probes).
+* **Without refine** (refine_factor=1), recall is capped by PQ16 near 0.56.
+  SOAR still adds 4-7 points.
+* **Costs:** the index is 42 MB instead of 22 MB (raw data is 491 MB), the
+  build took 12.1 s instead of 7.3 s, and each probed partition is about 1.85x
+  larger.
