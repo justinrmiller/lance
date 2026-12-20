@@ -1,5 +1,35 @@
 # Slate-ANN ideas: offline simulations
 
+## What Slate-ANN actually does
+
+From the preprint ([arXiv 2612.00002](https://arxiv.org/abs/2612.00002)) and
+[the repository](https://github.com/microsoft/Slate-ANN) (v0.0.1, single
+author). Several of the plan's assumptions needed correcting:
+
+* **PQ fetch gate:** PQ codes (16 B/vector) stay in RAM. ADC distances pick
+  which exact vectors to batch-fetch *at every graph hop*, and exact distances
+  steer the traversal (LEANN-style). It is not a final rerank, so porting it to
+  Lance's refine step is our own adaptation, not Slate's design. Neither the
+  paper nor the repo gives a threshold rule, defaults or a reads-vs-recall
+  ablation.
+* **IVF backend:** the docs say "soft-assigned posting lists" without saying
+  how many partitions per vector or which rule. SOAR is our choice, not
+  something Slate validated.
+* **Storage:** narrow vectors are stored on disk (int8: a 4-byte per-vector scale
+  `max|x|/127` followed by the codes, 132 B at 128-d) in 64 KiB blocks that
+  vectors never straddle. Vectors are relabeled in Cuthill-McKee-style BFS
+  order. The "elevator" scheduler sorts, de-duplicates and coalesces adjacent
+  blocks into runs, which lance-io already does.
+* **Measurements:** SIFT-1M only, on a 7200-rpm SATA HDD plus tmpfs. NVMe
+  numbers are modelled, not measured. **No object storage was evaluated.** The
+  DiskANN query numbers are published figures, because its local query path
+  deadlocked. No bytes-per-query or hop counts are reported, and the headline
+  uses a non-default PQ setting (m=32).
+
+Implication: there is no Slate S3 baseline to benchmark against, and Slate's
+wins are seek-bound (HDD). Phase 0 should benchmark Lance against itself on
+requests and bytes per query, not against Slate.
+
 Before changing Lance, these scripts replay two proposed ideas against real
 candidate pools, using the released `pylance` with numpy:
 

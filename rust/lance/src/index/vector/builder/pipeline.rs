@@ -1430,7 +1430,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         .clone()
         .ok_or_else(|| Error::invalid_input("IVF centroids not set before shuffling"))?;
     let f32_l2 = options.f32_l2();
-    let transformer = Arc::new(if f32_l2 == F32L2Kernel::FourAccumulators {
+    let transformer = if f32_l2 == F32L2Kernel::FourAccumulators {
         IvfTransformer::new_flat_with_l2(
             centroids,
             options.distance_type,
@@ -1446,7 +1446,13 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
             quantizer.clone().into(),
             None,
         )?
-    });
+    };
+    let transformer = Arc::new(
+        match options.ivf_params.as_ref().and_then(|p| p.soar_lambda) {
+            Some(lambda) => transformer.with_soar(lambda)?,
+            None => transformer,
+        },
+    );
 
     let shuffle_reader = shuffle_transformed(
         data,

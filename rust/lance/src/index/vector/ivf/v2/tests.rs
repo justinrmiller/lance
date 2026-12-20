@@ -5807,6 +5807,108 @@ async fn test_pq_matrix_case(nlist: usize, distance_type: DistanceType, version:
     assert_ge!(recall, 0.5, "recall: {recall}, row_ids: {row_ids:?}");
 }
 
+/// SOAR stores every row twice, returns each row once, and probing one
+/// partition finds at least as many true neighbors as single assignment.
+#[tokio::test]
+async fn test_build_ivf_pq_soar() {
+    const NLIST: usize = 4;
+    const QUERIES: usize = 10;
+    let batch = pq_matrix_batch::<Float32Type>(PQ_MATRIX_NUM_ROWS);
+    let vectors = batch["vector"].as_fixed_size_list().clone();
+
+    let mut recalls = Vec::new();
+    for soar_lambda in [None, Some(1.0)] {
+        let test_dir = TempStrDir::default();
+        let schema = batch.schema();
+        let batches = RecordBatchIterator::new(vec![Ok(batch.clone())], schema);
+        let mut dataset = Dataset::write(batches, test_dir.as_str(), None)
+            .await
+            .unwrap();
+        let mut params = pq_matrix_params(NLIST, DistanceType::L2, IndexFileVersion::V3);
+        for stage in &mut params.stages {
+            if let crate::index::vector::StageParams::Ivf(ivf) = stage {
+                // Enough samples per centroid to train all NLIST partitions.
+                ivf.sample_rate = LIGHTWEIGHT_IVF_SAMPLE_RATE;
+                ivf.soar_lambda = soar_lambda;
+            }
+        }
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        let stats: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+        let entries: u64 = stats["indices"][0]["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|partition| partition["size"].as_u64().unwrap())
+            .sum();
+        let copies = if soar_lambda.is_some() { 2 } else { 1 };
+        assert_eq!(entries, (copies * PQ_MATRIX_NUM_ROWS) as u64);
+
+        let mut hits = 0;
+        for i in 0..QUERIES {
+            let query = vectors.value(i * 7);
+            let truth = ground_truth(
+                &dataset,
+                "vector",
+                query.as_ref(),
+                PQ_MATRIX_K,
+                DistanceType::L2,
+            )
+            .await;
+            let result = dataset
+                .scan()
+                .nearest("vector", query.as_primitive::<Float32Type>(), PQ_MATRIX_K)
+                .unwrap()
+                .minimum_nprobes(1)
+                .maximum_nprobes(1)
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let row_ids = result[ROW_ID].as_primitive::<UInt64Type>().values();
+            let unique = row_ids.iter().copied().collect::<HashSet<_>>();
+            assert_eq!(unique.len(), row_ids.len(), "duplicate rows: {row_ids:?}");
+            let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+            assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+            hits += unique.intersection(&truth).count();
+        }
+        recalls.push(hits as f32 / (QUERIES * PQ_MATRIX_K) as f32);
+    }
+    let (single, soar) = (recalls[0], recalls[1]);
+    assert_ge!(
+        soar,
+        single,
+        "SOAR recall {soar} below single assignment {single}"
+    );
+}
+
+/// The legacy IVF_PQ writer is frozen, so it rejects SOAR instead of ignoring it.
+#[tokio::test]
+async fn test_legacy_ivf_pq_rejects_soar() {
+    let test_dir = TempStrDir::default();
+    let batch = pq_matrix_batch::<Float32Type>(PQ_MATRIX_NUM_ROWS);
+    let schema = batch.schema();
+    let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(batches, test_dir.as_str(), None)
+        .await
+        .unwrap();
+    let mut params = pq_matrix_params(2, DistanceType::L2, IndexFileVersion::Legacy);
+    for stage in &mut params.stages {
+        if let crate::index::vector::StageParams::Ivf(ivf) = stage {
+            ivf.soar_lambda = Some(1.0);
+        }
+    }
+    let err = dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("soar_lambda"), "{err}");
+}
+
 async fn test_index_impl<T: ArrowPrimitiveType>(
     params: VectorIndexParams,
     nlist: usize,

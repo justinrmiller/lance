@@ -1994,6 +1994,11 @@ async fn build_vector_index_impl(
                                 .to_string(),
                         ));
                     }
+                    if let Some(lambda) = ivf_params.soar_lambda {
+                        return Err(Error::invalid_input(format!(
+                            "Build Vector Index: soar_lambda={lambda} is not supported by the legacy IVF_PQ format"
+                        )));
+                    }
                     let files = build_ivf_pq_index(
                         dataset,
                         column,
@@ -3268,6 +3273,8 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
         merge_write_pipeline_depth: 0, // Default
+        // TODO: carry SOAR over from the base segment, so delta segments spill too.
+        soar_lambda: None,
     }
 }
 

@@ -510,6 +510,14 @@ impl Scanner {
             } else {
                 q.clone()
             };
+            // A SOAR index stores a row in two partitions. Ask for enough
+            // entries that the distinct best rows survive de-duplication.
+            let row_copies = soar_row_copies(&index_segments);
+            let candidates = ann_query.k * ann_query.refine_factor.unwrap_or(1) as usize;
+            let ann_query = Query {
+                k: ann_query.k * row_copies,
+                ..ann_query
+            };
 
             let ann_node = match vector_type {
                 DataType::FixedSizeList(_, _) => {
@@ -524,14 +532,22 @@ impl Scanner {
                     } else {
                         ann_query
                     };
-                    self.ann(
-                        &ann_query,
-                        &index_segments,
-                        filter_plan,
-                        overlay_block.clone(),
-                        ann_score_scale,
-                    )
-                    .await?
+                    let ann_node = self
+                        .ann(
+                            &ann_query,
+                            &index_segments,
+                            filter_plan,
+                            overlay_block.clone(),
+                            ann_score_scale,
+                        )
+                        .await?;
+                    if row_copies > 1 {
+                        Arc::new(crate::io::exec::knn::AnnDedupExec::new(
+                            ann_node, candidates,
+                        ))
+                    } else {
+                        ann_node
+                    }
                 }
                 DataType::List(_) => {
                     // XTR remains for the indices WARP cannot search.
@@ -2202,4 +2218,17 @@ mod tests {
         // Planning must preserve the explicit scope used by unindexed-fragment fallback.
         assert_eq!(scanner.fragments.as_ref().unwrap().len(), selected.len());
     }
+}
+
+/// The most partitions one row can be stored in across `segments`: 2 when any
+/// segment was built with SOAR spilling, else 1.
+fn soar_row_copies(segments: &[IndexMetadata]) -> usize {
+    let spilled = segments.iter().any(|segment| {
+        segment
+            .index_details
+            .as_ref()
+            .and_then(|details| details.to_msg::<VectorIndexDetails>().ok())
+            .is_some_and(|details| details.soar_lambda.is_some())
+    });
+    if spilled { 2 } else { 1 }
 }
