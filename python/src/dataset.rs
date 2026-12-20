@@ -5568,6 +5568,10 @@ fn prepare_vector_index_params(
             ivf_params.target_partition_size = Some(extract_in_range("target_partition_size", &n)?)
         };
 
+        if let Some(lambda) = kwargs.get_item("soar_lambda")? {
+            ivf_params.soar_lambda = Some(lambda.extract::<f32>()?)
+        };
+
         if let Some(n) = kwargs.get_item("shuffle_partition_concurrency")? {
             ivf_params.shuffle_partition_concurrency =
                 extract_in_range("shuffle_partition_concurrency", &n)?

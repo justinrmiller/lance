@@ -53,6 +53,8 @@ struct VectorDetailsJson {
     compression: Option<CompressionDetailsJson>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     runtime_hints: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soar_lambda: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -102,6 +104,7 @@ pub fn vector_index_details(
     let mut target_partition_size = 0u64;
     let mut hnsw_index_config = None;
     let mut compression = None;
+    let mut soar_lambda = None;
     let mut runtime_hints: HashMap<String, String> = params.runtime_hints.clone();
 
     for stage in &params.stages {
@@ -110,6 +113,7 @@ pub fn vector_index_details(
                 if let Some(tps) = ivf.target_partition_size.or(built_target) {
                     target_partition_size = tps as u64;
                 }
+                soar_lambda = ivf.soar_lambda;
                 runtime_hints.insert("lance.ivf.max_iters".to_string(), ivf.max_iters.to_string());
                 runtime_hints.insert(
                     "lance.ivf.sample_rate".to_string(),
@@ -170,6 +174,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
+        soar_lambda,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -250,6 +255,11 @@ pub fn target_partition_size_from_details(details: &prost_types::Any) -> Option<
     (details.target_partition_size > 0).then_some(details.target_partition_size as usize)
 }
 
+/// The SOAR lambda a vector segment was built with, if it spills.
+pub fn soar_lambda_from_details(details: &prost_types::Any) -> Option<f32> {
+    decode_vector_details(details).ok().flatten()?.soar_lambda
+}
+
 /// Runtime hints are applied on top of the reconstructed spec.
 // TODO: wire into a general `Dataset::rebuild_index` method so users can
 // regenerate an index from its stored details (e.g. after file corruption).
@@ -258,7 +268,10 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
 
     let metric = recorded_vector_metric(&d)?;
 
-    let mut ivf = IvfBuildParams::default();
+    let mut ivf = IvfBuildParams {
+        soar_lambda: d.soar_lambda,
+        ..Default::default()
+    };
     if d.target_partition_size > 0 {
         ivf.target_partition_size = Some(d.target_partition_size as usize);
     }
@@ -585,6 +598,7 @@ fn vector_details_json(d: VectorIndexDetails) -> VectorDetailsJson {
         hnsw,
         compression,
         runtime_hints: d.runtime_hints,
+        soar_lambda: d.soar_lambda,
     }
 }
 
@@ -653,6 +667,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         hnsw_index_config: None,
         compression,
         runtime_hints: Default::default(),
+        soar_lambda: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -793,6 +808,7 @@ async fn convert_v3_metadata_to_details(
         hnsw_index_config,
         compression,
         runtime_hints: Default::default(),
+        soar_lambda: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -842,6 +858,7 @@ mod tests {
             hnsw_index_config: hnsw,
             compression,
             runtime_hints: Default::default(),
+            soar_lambda: None,
         };
         prost_types::Any::from_msg(&details).unwrap()
     }
@@ -991,6 +1008,7 @@ mod tests {
                 hnsw_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
+                soar_lambda: None,
             };
             prost_types::Any::from_msg(&d).unwrap()
         };

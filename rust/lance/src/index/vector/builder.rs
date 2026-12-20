@@ -1048,6 +1048,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             optimize_options: self.optimize_options.clone(),
             target_partition_size: self.target_partition_size,
             address_domain: self.address_domain(),
+            soar_lambda: self.ivf_params.as_ref().and_then(|p| p.soar_lambda),
         }
     }
 

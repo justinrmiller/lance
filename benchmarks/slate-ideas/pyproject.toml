@@ -1,0 +1,18 @@
+[project]
+name = "slate-ideas"
+version = "0.1.0"
+description = "Offline simulations of Slate-ANN-inspired ideas for Lance vector search"
+requires-python = ">=3.11"
+dependencies = ["pylance", "pyarrow", "numpy", "h5py"]
+
+[dependency-groups]
+dev = ["ruff", "ty"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ANN"]

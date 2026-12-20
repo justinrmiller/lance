@@ -16,7 +16,8 @@ use tracing::instrument;
 use lance_arrow::RecordBatchExt;
 use lance_core::Result;
 use lance_linalg::distance::DistanceType;
-use lance_linalg::distance::l2::F32L2Kernel;
+use lance_linalg::distance::dot::{dot, dot_distance};
+use lance_linalg::distance::l2::{F32L2Kernel, l2};
 
 use crate::vector::kmeans::compute_partitions_arrow_array_with_l2;
 use crate::vector::transform::Transformer;
@@ -202,6 +203,181 @@ impl Transformer for PartitionTransformer {
     }
 }
 
+/// Appends a second copy of every row, assigned to its SOAR secondary partition.
+///
+/// SOAR (Sun et al., "SOAR: Improved Indexing for Approximate Nearest Neighbor
+/// Search", NeurIPS 2023) picks the secondary centroid `c'` minimizing
+/// `||x - c'||^2 + lambda * <r, x - c'>^2 / ||r||^2`, where `r = x - c` is the
+/// residual to the primary centroid. The second term penalizes a secondary
+/// residual parallel to the primary one, because a query that the primary
+/// partition misses is most likely to lie along `r`: plain nearest-two spilling
+/// duplicates rows into partitions that miss the same queries.
+///
+/// The rule is stated in residuals, so it holds for any primary assignment:
+/// the paper derives it for inner-product search, and it serves L2 (and
+/// cosine, normalized to L2) the same way. Only the stored centroid distance
+/// follows the metric.
+///
+/// It must run right after [`PartitionTransformer`], before any transform that
+/// reads the partition column (residuals, partition filters), so the copy is
+/// encoded against its own centroid.
+#[derive(Debug)]
+pub struct SoarSpillTransformer {
+    centroids: FixedSizeListArray,
+    vector_column: String,
+    lambda: f32,
+    distance_type: DistanceType,
+}
+
+impl SoarSpillTransformer {
+    /// `centroids` must be in the same (already normalized, for cosine) space
+    /// as the vectors. `distance_type` is the metric partitions are assigned
+    /// with, L2 or dot; it decides the copy's stored centroid distance.
+    pub fn try_new(
+        centroids: FixedSizeListArray,
+        vector_column: impl AsRef<str>,
+        lambda: f32,
+        distance_type: DistanceType,
+    ) -> Result<Self> {
+        if !matches!(distance_type, DistanceType::L2 | DistanceType::Dot) {
+            return Err(lance_core::Error::not_supported(format!(
+                "SOAR spilling supports the L2, cosine and dot metrics, got {distance_type}"
+            )));
+        }
+        if !lambda.is_finite() || lambda < 0.0 {
+            return Err(lance_core::Error::invalid_input(format!(
+                "soar_lambda must be finite and non-negative, got {lambda}"
+            )));
+        }
+        if centroids.len() < 2 {
+            return Err(lance_core::Error::invalid_input(format!(
+                "SOAR spilling needs at least 2 partitions, got {}",
+                centroids.len()
+            )));
+        }
+        if centroids.value_type() != arrow_schema::DataType::Float32 {
+            return Err(lance_core::Error::not_supported(format!(
+                "SOAR spilling supports float32 centroids only, got {}",
+                centroids.value_type()
+            )));
+        }
+        Ok(Self {
+            centroids,
+            vector_column: vector_column.as_ref().to_owned(),
+            lambda,
+            distance_type,
+        })
+    }
+
+    /// The SOAR secondary partition of `vector`, whose primary is `primary`,
+    /// and the copy's distance to that centroid in the assignment metric.
+    fn secondary(&self, vector: &[f32], primary: usize, centroids: &[f32]) -> (u32, f32) {
+        let dim = vector.len();
+        let residual: Vec<f32> = vector
+            .iter()
+            .zip(&centroids[primary * dim..(primary + 1) * dim])
+            .map(|(x, c)| x - c)
+            .collect();
+        let residual_norm = dot(&residual, &residual);
+        let residual_dot_x = dot(&residual, vector);
+        let mut best = (u32::MAX, f32::INFINITY, f32::INFINITY);
+        for (part_id, centroid) in centroids.chunks_exact(dim).enumerate() {
+            if part_id == primary {
+                continue;
+            }
+            let dist = l2(vector, centroid);
+            // A vector sitting on its centroid has no direction to avoid.
+            let parallel = if residual_norm > f32::EPSILON {
+                let r_dot_offset = residual_dot_x - dot(&residual, centroid);
+                r_dot_offset * r_dot_offset / residual_norm
+            } else {
+                0.0
+            };
+            let loss = dist + self.lambda * parallel;
+            if loss < best.1 {
+                best = (part_id as u32, loss, dist);
+            }
+        }
+        let dist = match self.distance_type {
+            DistanceType::Dot => {
+                let part = best.0 as usize;
+                dot_distance(vector, &centroids[part * dim..(part + 1) * dim])
+            }
+            _ => best.2,
+        };
+        (best.0, dist)
+    }
+}
+
+impl Transformer for SoarSpillTransformer {
+    #[instrument(name = "SoarSpillTransformer::transform", level = "debug", skip_all)]
+    fn transform(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let vectors = batch
+            .column_by_name(&self.vector_column)
+            .and_then(|arr| arr.as_fixed_size_list_opt())
+            .ok_or_else(|| {
+                lance_core::Error::index(format!(
+                    "SoarSpillTransformer: column {} is missing or not a FixedSizeList",
+                    self.vector_column
+                ))
+            })?;
+        let values = vectors
+            .values()
+            .as_primitive_opt::<arrow_array::types::Float32Type>()
+            .ok_or_else(|| {
+                lance_core::Error::not_supported(format!(
+                    "SOAR spilling supports float32 vectors only, got {}",
+                    vectors.value_type()
+                ))
+            })?;
+        let primaries = batch
+            .column_by_name(PART_ID_COLUMN)
+            .ok_or_else(|| {
+                lance_core::Error::index(
+                    "SoarSpillTransformer must run after partition assignment".to_string(),
+                )
+            })?
+            .as_primitive::<UInt32Type>();
+        let centroids = self
+            .centroids
+            .values()
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values();
+        let dim = vectors.value_length() as usize;
+        let values = &values.values()[vectors.offset() * dim..];
+
+        let (secondaries, dists): (Vec<Option<u32>>, Vec<Option<f32>>) = primaries
+            .iter()
+            .enumerate()
+            .map(|(row, primary)| match primary {
+                Some(primary) if vectors.is_valid(row) => {
+                    let vector = &values[row * dim..(row + 1) * dim];
+                    let (part_id, dist) = self.secondary(vector, primary as usize, centroids);
+                    (Some(part_id), Some(dist))
+                }
+                _ => (None, None),
+            })
+            .unzip();
+
+        let mut spilled = batch.drop_column(PART_ID_COLUMN)?.try_with_column(
+            PART_ID_FIELD.clone(),
+            Arc::new(UInt32Array::from(secondaries)),
+        )?;
+        if batch.column_by_name(CENTROID_DIST_COLUMN).is_some() {
+            spilled = spilled.drop_column(CENTROID_DIST_COLUMN)?.try_with_column(
+                CENTROID_DIST_FIELD.clone(),
+                Arc::new(Float32Array::from(dists)),
+            )?;
+        }
+        // Keep the input's column order so the two halves concatenate.
+        let spilled = spilled.project_by_schema(batch.schema().as_ref())?;
+        Ok(arrow_select::concat::concat_batches(
+            &batch.schema(),
+            [batch, &spilled],
+        )?)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PartitionFilter {
     /// The partition column name.
@@ -260,6 +436,110 @@ mod tests {
     use lance_arrow::FixedSizeListArrayExt;
 
     const VECTOR_COLUMN: &str = "v";
+
+    /// x = (0.5, 0) belongs to c0 = (0, 0). c1 = (1.2, 0) is the second
+    /// nearest centroid, but it lies along the residual r = (0.5, 0): a query
+    /// c0 misses in that direction is also likely missed by c1. SOAR's
+    /// orthogonality term picks c2 = (0.5, 0.8) instead; with lambda = 0 it
+    /// degenerates to nearest-2 spilling.
+    #[rstest::rstest]
+    #[case::soar(1.0, 2)]
+    #[case::nearest_two(0.0, 1)]
+    fn soar_spill_picks_an_orthogonal_secondary(#[case] lambda: f32, #[case] secondary: u32) {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0, 0.0, 1.2, 0.0, 0.5, 0.8]),
+            2,
+        )
+        .unwrap();
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.5f32, 0.0]), 2)
+                .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([(VECTOR_COLUMN, Arc::new(vectors) as ArrayRef)]).unwrap();
+        let assigned =
+            PartitionTransformer::new(centroids.clone(), DistanceType::L2, VECTOR_COLUMN)
+                .with_distance(true)
+                .transform(&batch)
+                .unwrap();
+        let spilled =
+            SoarSpillTransformer::try_new(centroids, VECTOR_COLUMN, lambda, DistanceType::L2)
+                .unwrap()
+                .transform(&assigned)
+                .unwrap();
+
+        assert_eq!(spilled.num_rows(), 2);
+        assert_eq!(spilled.schema(), assigned.schema());
+        let part_ids = spilled[PART_ID_COLUMN].as_primitive::<UInt32Type>();
+        assert_eq!(part_ids.values().to_vec(), vec![0, secondary]);
+        // The copy carries its distance to its own centroid, for RQ's encoding.
+        let dists = spilled[CENTROID_DIST_COLUMN].as_primitive::<Float32Type>();
+        let expected = if secondary == 2 { 0.64 } else { 0.49 };
+        assert!(
+            (dists.value(1) - expected).abs() < 1e-5,
+            "{}",
+            dists.value(1)
+        );
+    }
+
+    #[test]
+    fn soar_spill_rejects_invalid_lambda() {
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0, 1.0]), 1).unwrap();
+        for lambda in [-1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                SoarSpillTransformer::try_new(
+                    centroids.clone(),
+                    VECTOR_COLUMN,
+                    lambda,
+                    DistanceType::L2
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            SoarSpillTransformer::try_new(centroids, VECTOR_COLUMN, 1.0, DistanceType::Hamming)
+                .is_err()
+        );
+    }
+
+    /// Under dot product the copy goes to another partition and stores its
+    /// dot distance, `1 - <x, c'>`, the metric RQ's dot encoding expects.
+    #[test]
+    fn soar_spill_stores_dot_distance() {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0]),
+            2,
+        )
+        .unwrap();
+        let x = [0.9f32, 0.3];
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(x.to_vec()), 2).unwrap();
+        let batch =
+            RecordBatch::try_from_iter([(VECTOR_COLUMN, Arc::new(vectors) as ArrayRef)]).unwrap();
+        let assigned =
+            PartitionTransformer::new(centroids.clone(), DistanceType::Dot, VECTOR_COLUMN)
+                .with_distance(true)
+                .transform(&batch)
+                .unwrap();
+        let spilled =
+            SoarSpillTransformer::try_new(centroids.clone(), VECTOR_COLUMN, 1.0, DistanceType::Dot)
+                .unwrap()
+                .transform(&assigned)
+                .unwrap();
+
+        let part_ids = spilled[PART_ID_COLUMN].as_primitive::<UInt32Type>();
+        assert_eq!(part_ids.value(0), 0, "x is nearest c0 by dot product");
+        let secondary = part_ids.value(1) as usize;
+        assert_ne!(secondary, 0);
+        let values = centroids.values().as_primitive::<Float32Type>().values();
+        let expected = 1.0 - dot(&x, &values[secondary * 2..secondary * 2 + 2]);
+        let dists = spilled[CENTROID_DIST_COLUMN].as_primitive::<Float32Type>();
+        assert!(
+            (dists.value(1) - expected).abs() < 1e-6,
+            "{}",
+            dists.value(1)
+        );
+    }
 
     #[test]
     fn hnsw_build_assignment_uses_its_pair_reduction() {

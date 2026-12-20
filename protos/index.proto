@@ -230,6 +230,16 @@ message VectorIndexDetails {
    * Unrecognized keys must be silently ignored by all runtimes.
    */
   map<string, string> runtime_hints = 9;
+
+  /* SOAR spilling of the IVF partition assignment (experimental).
+   * Absent: every vector is stored in exactly one partition, its nearest centroid.
+   * Present: every vector is also stored in one secondary partition chosen by the
+   * SOAR loss ||x - c'||^2 + lambda * <r, x - c'>^2 / ||r||^2, where r = x - c is
+   * the residual to the primary centroid, and the value is that lambda. A row id
+   * then appears in up to two partitions, so searches must de-duplicate results.
+   * Numbered 20 to leave 10-19 for new compression arms and other fields.
+   */
+  optional float soar_lambda = 20;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

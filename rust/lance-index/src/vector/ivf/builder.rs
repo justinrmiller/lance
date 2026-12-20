@@ -139,6 +139,15 @@ pub struct IvfBuildParams {
     /// A deeper pipeline holds roughly this many partitions of encoded pages in memory.
     /// Used by single-node builds only.
     pub merge_write_pipeline_depth: usize,
+
+    /// Experimental SOAR spilling: when set, every vector is also stored in a
+    /// secondary partition chosen by the SOAR loss with this `lambda`
+    /// (`||x - c'||^2 + lambda * <r, x - c'>^2 / ||r||^2`, `r` the residual to
+    /// the primary centroid). Probing fewer partitions then reaches the same
+    /// recall, at the cost of an index with twice the entries. Only the L2 and
+    /// cosine metrics support it. `None` (the default) keeps one partition per
+    /// vector.
+    pub soar_lambda: Option<f32>,
 }
 
 impl Default for IvfBuildParams {
@@ -161,6 +170,7 @@ impl Default for IvfBuildParams {
             shuffle_partition_concurrency: 2,
             storage_options: None,
             merge_write_pipeline_depth: 0,
+            soar_lambda: None,
         }
     }
 }

@@ -103,6 +103,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         &sources,
         &append_options,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -118,6 +119,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         "vector",
         &sources,
         &OptimizeOptions::merge(1),
+        None,
         None,
     )
     .await

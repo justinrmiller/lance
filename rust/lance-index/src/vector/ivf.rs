@@ -136,6 +136,13 @@ pub struct IvfTransformer {
 
     /// Metric type to compute pair-wise vector distance.
     distance_type: DistanceType,
+
+    /// Position of the partition-assignment step in `transforms`, where
+    /// [`Self::with_soar`] inserts the spill step.
+    partition_step: Option<usize>,
+
+    /// Vector column the chain transforms, when built by a constructor that knows it.
+    vector_column: Option<String>,
     f32_l2: F32L2Kernel,
 }
 
@@ -150,8 +157,40 @@ impl IvfTransformer {
             centroids,
             distance_type: metric_type,
             f32_l2: F32L2Kernel::Standard,
+            partition_step: None,
+            vector_column: None,
             transforms,
         }
+    }
+
+    /// Also store every vector in its SOAR secondary partition.
+    ///
+    /// See `transform::SoarSpillTransformer` for the rule. Chains that assign
+    /// partitions by L2 (the L2 and cosine metrics) or by dot product
+    /// support it.
+    pub fn with_soar(mut self, lambda: f32) -> Result<Self> {
+        // One partition has nowhere to spill to, as when a small table
+        // trains fewer partitions than requested.
+        if self.centroids.len() < 2 {
+            return Ok(self);
+        }
+        let Some(step) = self.partition_step else {
+            return Err(Error::not_supported(
+                "SOAR spilling needs a transform chain that assigns partitions",
+            ));
+        };
+        let column = self
+            .vector_column
+            .clone()
+            .ok_or_else(|| Error::not_supported("SOAR spilling needs the chain's vector column"))?;
+        let spill = transform::SoarSpillTransformer::try_new(
+            self.centroids.clone(),
+            column,
+            lambda,
+            self.distance_type,
+        )?;
+        self.transforms.insert(step + 1, Arc::new(spill));
+        Ok(self)
     }
 
     pub fn new_partition_transformer(
@@ -187,6 +226,7 @@ impl IvfTransformer {
         };
         transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
 
+        let partition_step = transforms.len();
         let partition_transform = Arc::new(PartitionTransformer::new_with_l2(
             centroids.clone(),
             distance_type,
@@ -194,7 +234,8 @@ impl IvfTransformer {
             f32_l2,
         ));
         transforms.push(partition_transform);
-        let mut transformer = Self::new(centroids, distance_type, transforms);
+        let mut transformer = Self::new(centroids, distance_type, transforms)
+            .with_partition_step(partition_step, vector_column);
         transformer.f32_l2 = f32_l2;
         transformer
     }
@@ -265,6 +306,7 @@ impl IvfTransformer {
         };
         transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
 
+        let partition_step = transforms.len();
         let partition_transform = Arc::new(PartitionTransformer::new(
             centroids.clone(),
             distance_type,
@@ -293,6 +335,7 @@ impl IvfTransformer {
         )));
 
         Self::new(centroids, distance_type, transforms)
+            .with_partition_step(partition_step, vector_column)
     }
 
     fn with_sq(
@@ -315,6 +358,7 @@ impl IvfTransformer {
         };
         transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
 
+        let partition_step = transforms.len();
         let partition_transformer = Arc::new(PartitionTransformer::new(
             centroids.clone(),
             distance_type,
@@ -336,6 +380,7 @@ impl IvfTransformer {
         )));
 
         Self::new(centroids, distance_type, transforms)
+            .with_partition_step(partition_step, vector_column)
     }
 
     fn with_rq(
@@ -362,6 +407,7 @@ impl IvfTransformer {
             transforms.push(pre_transform);
         }
 
+        let partition_step = transforms.len();
         let partition_transform = Arc::new(
             PartitionTransformer::new(centroids.clone(), distance_type, vector_column)
                 .with_distance(true),
@@ -388,7 +434,14 @@ impl IvfTransformer {
             vector_column,
         )?));
 
-        Ok(Self::new(centroids, distance_type, transforms))
+        Ok(Self::new(centroids, distance_type, transforms)
+            .with_partition_step(partition_step, vector_column))
+    }
+
+    fn with_partition_step(mut self, step: usize, vector_column: &str) -> Self {
+        self.partition_step = Some(step);
+        self.vector_column = Some(vector_column.to_owned());
+        self
     }
 
     #[inline]

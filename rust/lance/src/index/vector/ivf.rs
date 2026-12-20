@@ -819,6 +819,13 @@ pub(crate) async fn optimize_vector_indices(
             .next()
             .and_then(|(metadata, _)| metadata.index_details.as_deref())
             .and_then(target_partition_size_from_details);
+        // New rows spill like the rows already indexed: a segment written
+        // here copies its details, so the planner de-duplicates it anyway.
+        let soar_lambda = logical_index
+            .segments()
+            .next()
+            .and_then(|(metadata, _)| metadata.index_details.as_deref())
+            .and_then(super::details::soar_lambda_from_details);
         return optimize_vector_indices_v2(
             &dataset,
             unindexed,
@@ -826,6 +833,7 @@ pub(crate) async fn optimize_vector_indices(
             &sources,
             options,
             target_partition_size,
+            soar_lambda,
         )
         .await;
     }
@@ -919,6 +927,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     frag_reuse_index: Option<Arc<lance_index::frag_reuse::CompactFragReuseIndex>>,
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
+    soar_lambda: Option<f32>,
     ivf: IvfModel,
     quantizer: Q,
     existing_sources: Vec<ExistingIndex>,
@@ -948,6 +957,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         optimize_options: Some(options.clone()),
         target_partition_size,
         address_domain,
+        soar_lambda,
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),
@@ -980,6 +990,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     existing_indices: &[ExistingIndex],
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
+    soar_lambda: Option<f32>,
 ) -> Result<(Uuid, usize, Vec<IndexFile>)> {
     // Sanity check the indices
     if existing_indices.is_empty() {
@@ -1026,6 +1037,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     frag_reuse_index,
                     options,
                     target_partition_size,
+                    soar_lambda,
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
@@ -1043,6 +1055,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     frag_reuse_index,
                     options,
                     target_partition_size,
+                    soar_lambda,
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
@@ -1063,6 +1076,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1082,6 +1096,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1101,6 +1116,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1119,6 +1135,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1139,6 +1156,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     frag_reuse_index,
                     options,
                     target_partition_size,
+                    soar_lambda,
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
@@ -1156,6 +1174,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     frag_reuse_index,
                     options,
                     target_partition_size,
+                    soar_lambda,
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
@@ -1176,6 +1195,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1195,6 +1215,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1214,6 +1235,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
@@ -1233,6 +1255,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 frag_reuse_index,
                 options,
                 target_partition_size,
+                soar_lambda,
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
