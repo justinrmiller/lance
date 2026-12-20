@@ -36,6 +36,9 @@ pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantiza
     /// otherwise. The scan of new rows, and any re-read of a stored
     /// identifier, has to name the same domain.
     pub address_domain: bool,
+    /// SOAR lambda for the rows this build assigns: the build parameter for a
+    /// fresh build, or the one recorded on the segments an optimize extends.
+    pub soar_lambda: Option<f32>,
 }
 
 impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
@@ -87,6 +90,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         // A build started from parameters alone extends nothing, so it takes
         // a fresh build's domain.
         let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
+        let soar_lambda = ivf_params.as_ref().and_then(|params| params.soar_lambda);
         Self {
             store: dataset.table_state.object_store.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
@@ -106,6 +110,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
             optimize_options: None,
             target_partition_size: None,
             address_domain,
+            soar_lambda,
         }
     }
 }
@@ -1447,12 +1452,10 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
             None,
         )?
     };
-    let transformer = Arc::new(
-        match options.ivf_params.as_ref().and_then(|p| p.soar_lambda) {
-            Some(lambda) => transformer.with_soar(lambda)?,
-            None => transformer,
-        },
-    );
+    let transformer = Arc::new(match options.soar_lambda {
+        Some(lambda) => transformer.with_soar(lambda)?,
+        None => transformer,
+    });
 
     let shuffle_reader = shuffle_transformed(
         data,

@@ -5886,6 +5886,81 @@ async fn test_build_ivf_pq_soar() {
     );
 }
 
+/// Rows added after the build spill too, whether optimize appends a delta
+/// segment or merges them into the existing one, and every segment records
+/// SOAR so searches keep de-duplicating.
+#[rstest]
+#[case::append(OptimizeOptions::append(), 2)]
+#[case::merge(OptimizeOptions::merge(10), 1)]
+#[tokio::test]
+async fn test_soar_spills_appended_rows(
+    #[case] optimize: OptimizeOptions,
+    #[case] expected_segments: usize,
+) {
+    const APPENDED: usize = 128;
+    let test_dir = TempStrDir::default();
+    let (mut dataset, _) = generate_test_dataset::<Float32Type>(test_dir.as_str(), 0.0..1.0).await;
+    let mut ivf_params = IvfBuildParams::new(4);
+    ivf_params.soar_lambda = Some(1.0);
+    let pq_params = PQBuildParams {
+        num_sub_vectors: 4,
+        ..Default::default()
+    };
+    let params = VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let appended = append_dataset::<Float32Type>(&mut dataset, APPENDED, 0.0..1.0).await;
+    dataset.optimize_indices(&optimize).await.unwrap();
+
+    let segments = dataset.load_indices().await.unwrap();
+    assert_eq!(segments.len(), expected_segments);
+    for segment in segments.iter() {
+        let details = segment.index_details.as_deref().unwrap();
+        assert_eq!(
+            crate::index::vector::details::soar_lambda_from_details(details),
+            Some(1.0),
+            "segment {} lost its SOAR lambda",
+            segment.uuid
+        );
+    }
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+    let entries: u64 = stats["indices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|index| index["partitions"].as_array().unwrap())
+        .map(|partition| partition["size"].as_u64().unwrap())
+        .sum();
+    assert_eq!(entries, (2 * (NUM_ROWS + APPENDED)) as u64);
+
+    // An appended row is found, once, among its own nearest neighbors.
+    let query = appended.as_fixed_size_list().value(0);
+    let result = dataset
+        .scan()
+        .nearest("vector", query.as_primitive::<Float32Type>(), 10)
+        .unwrap()
+        .minimum_nprobes(4)
+        .maximum_nprobes(4)
+        // All partitions are probed; refine takes 4-sub-vector PQ noise out
+        // of the check, so it measures what the index holds.
+        .refine(10)
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let row_ids = result[ROW_ID].as_primitive::<UInt64Type>().values();
+    let unique = row_ids.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(unique.len(), row_ids.len(), "duplicate rows: {row_ids:?}");
+    assert_eq!(row_ids.len(), 10);
+    let truth = ground_truth(&dataset, "vector", query.as_ref(), 10, DistanceType::L2).await;
+    let recall = unique.intersection(&truth).count() as f32 / 10.0;
+    assert_ge!(recall, 0.5, "recall {recall}");
+}
+
 /// The legacy IVF_PQ writer is frozen, so it rejects SOAR instead of ignoring it.
 #[tokio::test]
 async fn test_legacy_ivf_pq_rejects_soar() {

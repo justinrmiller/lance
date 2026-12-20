@@ -255,6 +255,11 @@ pub fn target_partition_size_from_details(details: &prost_types::Any) -> Option<
     (details.target_partition_size > 0).then_some(details.target_partition_size as usize)
 }
 
+/// The SOAR lambda a vector segment was built with, if it spills.
+pub fn soar_lambda_from_details(details: &prost_types::Any) -> Option<f32> {
+    decode_vector_details(details).ok().flatten()?.soar_lambda
+}
+
 /// Runtime hints are applied on top of the reconstructed spec.
 // TODO: wire into a general `Dataset::rebuild_index` method so users can
 // regenerate an index from its stored details (e.g. after file corruption).
@@ -264,6 +269,7 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
     let metric = recorded_vector_metric(&d)?;
 
     let mut ivf = IvfBuildParams::default();
+    ivf.soar_lambda = d.soar_lambda;
     if d.target_partition_size > 0 {
         ivf.target_partition_size = Some(d.target_partition_size as usize);
     }
