@@ -538,7 +538,9 @@ pub(super) async fn serialize_regular_index_statistics(
             // id or taking a row.
             "results_are_row_addrs": metadata.results_are_row_addrs(),
         }));
-        indices_stats.push(statistics.statistics);
+        let mut segment_stats = statistics.statistics;
+        annotate_soar_copies(metadata, &mut segment_stats);
+        indices_stats.push(segment_stats);
     }
     let index_uri = index_uri.unwrap_or_else(|| "unknown".to_string());
 
@@ -583,6 +585,37 @@ pub(super) async fn serialize_regular_index_statistics(
     });
 
     serialize_index_statistics(&stats).map(Some)
+}
+
+/// A SOAR segment stores every row in two partitions, so its partition sizes
+/// sum to twice its rows. Say so next to them: `row_copies` and `num_entries`
+/// let a reader turn entries back into rows (the index-level
+/// `num_indexed_rows` already counts rows, from fragment coverage).
+fn annotate_soar_copies(metadata: &IndexMetadata, stats: &mut serde_json::Value) {
+    let Some(lambda) = metadata
+        .index_details
+        .as_deref()
+        .and_then(crate::index::vector::details::soar_lambda_from_details)
+    else {
+        return;
+    };
+    let Some(stats) = stats.as_object_mut() else {
+        return;
+    };
+    let num_entries = stats
+        .get("partitions")
+        .and_then(|partitions| partitions.as_array())
+        .map(|partitions| {
+            partitions
+                .iter()
+                .filter_map(|partition| partition.get("size").and_then(|size| size.as_u64()))
+                .sum::<u64>()
+        });
+    stats.insert("soar_lambda".to_string(), json!(lambda));
+    stats.insert("row_copies".to_string(), json!(2));
+    if let Some(num_entries) = num_entries {
+        stats.insert("num_entries".to_string(), json!(num_entries));
+    }
 }
 
 async fn collect_regular_indices_statistics(

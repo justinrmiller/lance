@@ -16,7 +16,7 @@ use tracing::instrument;
 use lance_arrow::RecordBatchExt;
 use lance_core::Result;
 use lance_linalg::distance::DistanceType;
-use lance_linalg::distance::dot::dot;
+use lance_linalg::distance::dot::{dot, dot_distance};
 use lance_linalg::distance::l2::{F32L2Kernel, l2};
 
 use crate::vector::kmeans::compute_partitions_arrow_array_with_l2;
@@ -213,6 +213,11 @@ impl Transformer for PartitionTransformer {
 /// partition misses is most likely to lie along `r`: plain nearest-two spilling
 /// duplicates rows into partitions that miss the same queries.
 ///
+/// The rule is stated in residuals, so it holds for any primary assignment:
+/// the paper derives it for inner-product search, and it serves L2 (and
+/// cosine, normalized to L2) the same way. Only the stored centroid distance
+/// follows the metric.
+///
 /// It must run right after [`PartitionTransformer`], before any transform that
 /// reads the partition column (residuals, partition filters), so the copy is
 /// encoded against its own centroid.
@@ -221,16 +226,24 @@ pub struct SoarSpillTransformer {
     centroids: FixedSizeListArray,
     vector_column: String,
     lambda: f32,
+    distance_type: DistanceType,
 }
 
 impl SoarSpillTransformer {
     /// `centroids` must be in the same (already normalized, for cosine) space
-    /// as the vectors and compared with L2.
+    /// as the vectors. `distance_type` is the metric partitions are assigned
+    /// with, L2 or dot; it decides the copy's stored centroid distance.
     pub fn try_new(
         centroids: FixedSizeListArray,
         vector_column: impl AsRef<str>,
         lambda: f32,
+        distance_type: DistanceType,
     ) -> Result<Self> {
+        if !matches!(distance_type, DistanceType::L2 | DistanceType::Dot) {
+            return Err(lance_core::Error::not_supported(format!(
+                "SOAR spilling supports the L2, cosine and dot metrics, got {distance_type}"
+            )));
+        }
         if !lambda.is_finite() || lambda < 0.0 {
             return Err(lance_core::Error::invalid_input(format!(
                 "soar_lambda must be finite and non-negative, got {lambda}"
@@ -252,10 +265,12 @@ impl SoarSpillTransformer {
             centroids,
             vector_column: vector_column.as_ref().to_owned(),
             lambda,
+            distance_type,
         })
     }
 
-    /// The SOAR secondary partition of `vector`, whose primary is `primary`.
+    /// The SOAR secondary partition of `vector`, whose primary is `primary`,
+    /// and the copy's distance to that centroid in the assignment metric.
     fn secondary(&self, vector: &[f32], primary: usize, centroids: &[f32]) -> (u32, f32) {
         let dim = vector.len();
         let residual: Vec<f32> = vector
@@ -283,7 +298,14 @@ impl SoarSpillTransformer {
                 best = (part_id as u32, loss, dist);
             }
         }
-        (best.0, best.2)
+        let dist = match self.distance_type {
+            DistanceType::Dot => {
+                let part = best.0 as usize;
+                dot_distance(vector, &centroids[part * dim..(part + 1) * dim])
+            }
+            _ => best.2,
+        };
+        (best.0, dist)
     }
 }
 
@@ -439,10 +461,11 @@ mod tests {
                 .with_distance(true)
                 .transform(&batch)
                 .unwrap();
-        let spilled = SoarSpillTransformer::try_new(centroids, VECTOR_COLUMN, lambda)
-            .unwrap()
-            .transform(&assigned)
-            .unwrap();
+        let spilled =
+            SoarSpillTransformer::try_new(centroids, VECTOR_COLUMN, lambda, DistanceType::L2)
+                .unwrap()
+                .transform(&assigned)
+                .unwrap();
 
         assert_eq!(spilled.num_rows(), 2);
         assert_eq!(spilled.schema(), assigned.schema());
@@ -464,9 +487,58 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0, 1.0]), 1).unwrap();
         for lambda in [-1.0, f32::NAN, f32::INFINITY] {
             assert!(
-                SoarSpillTransformer::try_new(centroids.clone(), VECTOR_COLUMN, lambda).is_err()
+                SoarSpillTransformer::try_new(
+                    centroids.clone(),
+                    VECTOR_COLUMN,
+                    lambda,
+                    DistanceType::L2
+                )
+                .is_err()
             );
         }
+        assert!(
+            SoarSpillTransformer::try_new(centroids, VECTOR_COLUMN, 1.0, DistanceType::Hamming)
+                .is_err()
+        );
+    }
+
+    /// Under dot product the copy goes to another partition and stores its
+    /// dot distance, `1 - <x, c'>`, the metric RQ's dot encoding expects.
+    #[test]
+    fn soar_spill_stores_dot_distance() {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0]),
+            2,
+        )
+        .unwrap();
+        let x = [0.9f32, 0.3];
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(x.to_vec()), 2).unwrap();
+        let batch =
+            RecordBatch::try_from_iter([(VECTOR_COLUMN, Arc::new(vectors) as ArrayRef)]).unwrap();
+        let assigned =
+            PartitionTransformer::new(centroids.clone(), DistanceType::Dot, VECTOR_COLUMN)
+                .with_distance(true)
+                .transform(&batch)
+                .unwrap();
+        let spilled =
+            SoarSpillTransformer::try_new(centroids.clone(), VECTOR_COLUMN, 1.0, DistanceType::Dot)
+                .unwrap()
+                .transform(&assigned)
+                .unwrap();
+
+        let part_ids = spilled[PART_ID_COLUMN].as_primitive::<UInt32Type>();
+        assert_eq!(part_ids.value(0), 0, "x is nearest c0 by dot product");
+        let secondary = part_ids.value(1) as usize;
+        assert_ne!(secondary, 0);
+        let values = centroids.values().as_primitive::<Float32Type>().values();
+        let expected = 1.0 - dot(&x, &values[secondary * 2..secondary * 2 + 2]);
+        let dists = spilled[CENTROID_DIST_COLUMN].as_primitive::<Float32Type>();
+        assert!(
+            (dists.value(1) - expected).abs() < 1e-6,
+            "{}",
+            dists.value(1)
+        );
     }
 
     #[test]

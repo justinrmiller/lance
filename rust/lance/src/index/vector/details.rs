@@ -268,8 +268,10 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
 
     let metric = recorded_vector_metric(&d)?;
 
-    let mut ivf = IvfBuildParams::default();
-    ivf.soar_lambda = d.soar_lambda;
+    let mut ivf = IvfBuildParams {
+        soar_lambda: d.soar_lambda,
+        ..Default::default()
+    };
     if d.target_partition_size > 0 {
         ivf.target_partition_size = Some(d.target_partition_size as usize);
     }

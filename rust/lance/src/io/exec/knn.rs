@@ -108,7 +108,7 @@ mod batch;
 mod batch_probe;
 mod batch_quantized;
 mod dedup;
-pub(crate) use dedup::AnnDedupExec;
+pub use dedup::AnnDedupExec;
 mod direct_take;
 #[cfg(test)]
 mod direct_take_tests;

@@ -330,7 +330,7 @@ pub struct VectorIndexDetails {
     /// SOAR loss ||x - c'||^2 + lambda * <r, x - c'>^2 / ||r||^2, where r = x - c is
     /// the residual to the primary centroid, and the value is that lambda. A row id
     /// then appears in up to two partitions, so searches must de-duplicate results.
-    #[prost(float, optional, tag = "10")]
+    #[prost(float, optional, tag = "20")]
     pub soar_lambda: ::core::option::Option<f32>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,

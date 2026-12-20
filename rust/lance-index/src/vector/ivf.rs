@@ -165,8 +165,9 @@ impl IvfTransformer {
 
     /// Also store every vector in its SOAR secondary partition.
     ///
-    /// See [`transform::SoarSpillTransformer`]. Only chains that assign
-    /// partitions with L2 (the L2 and cosine metrics) support it.
+    /// See `transform::SoarSpillTransformer` for the rule. Chains that assign
+    /// partitions by L2 (the L2 and cosine metrics) or by dot product
+    /// support it.
     pub fn with_soar(mut self, lambda: f32) -> Result<Self> {
         // One partition has nowhere to spill to, as when a small table
         // trains fewer partitions than requested.
@@ -178,18 +179,16 @@ impl IvfTransformer {
                 "SOAR spilling needs a transform chain that assigns partitions",
             ));
         };
-        if self.distance_type != DistanceType::L2 {
-            return Err(Error::not_supported(format!(
-                "SOAR spilling supports the L2 and cosine metrics only, got {}",
-                self.distance_type
-            )));
-        }
         let column = self
             .vector_column
             .clone()
             .ok_or_else(|| Error::not_supported("SOAR spilling needs the chain's vector column"))?;
-        let spill =
-            transform::SoarSpillTransformer::try_new(self.centroids.clone(), column, lambda)?;
+        let spill = transform::SoarSpillTransformer::try_new(
+            self.centroids.clone(),
+            column,
+            lambda,
+            self.distance_type,
+        )?;
         self.transforms.insert(step + 1, Arc::new(spill));
         Ok(self)
     }

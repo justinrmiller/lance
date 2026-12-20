@@ -237,8 +237,9 @@ message VectorIndexDetails {
    * SOAR loss ||x - c'||^2 + lambda * <r, x - c'>^2 / ||r||^2, where r = x - c is
    * the residual to the primary centroid, and the value is that lambda. A row id
    * then appears in up to two partitions, so searches must de-duplicate results.
+   * Numbered 20 to leave 10-19 for new compression arms and other fields.
    */
-  optional float soar_lambda = 10;
+  optional float soar_lambda = 20;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

@@ -532,22 +532,15 @@ impl Scanner {
                     } else {
                         ann_query
                     };
-                    let ann_node = self
-                        .ann(
-                            &ann_query,
-                            &index_segments,
-                            filter_plan,
-                            overlay_block.clone(),
-                            ann_score_scale,
-                        )
-                        .await?;
-                    if row_copies > 1 {
-                        Arc::new(crate::io::exec::knn::AnnDedupExec::new(
-                            ann_node, candidates,
-                        ))
-                    } else {
-                        ann_node
-                    }
+                    self.ann(
+                        &ann_query,
+                        &index_segments,
+                        filter_plan,
+                        overlay_block.clone(),
+                        ann_score_scale,
+                        (row_copies > 1).then_some(candidates),
+                    )
+                    .await?
                 }
                 DataType::List(_) => {
                     // XTR remains for the indices WARP cannot search.
@@ -560,8 +553,14 @@ impl Scanner {
                         )
                         .await?
                     } else {
-                        self.multivec_ann(&q, &index_segments, filter_plan, overlay_block.clone())
-                            .await?
+                        self.multivec_ann(
+                            &q,
+                            &index_segments,
+                            filter_plan,
+                            overlay_block.clone(),
+                            row_copies,
+                        )
+                        .await?
                     }
                 }
                 _ => unreachable!(),
@@ -725,6 +724,11 @@ impl Scanner {
         // The batch node cannot apply caller-supplied or overlay block masks,
         // even when fast search skips re-scoring the updated rows.
         if self.external_row_mask.is_some() || !stale_rows.is_empty() {
+            return Ok(false);
+        }
+        // The shared batch scan cannot drop a SOAR row's second copy. Per-key
+        // search de-duplicates each key's results.
+        if soar_row_copies(segments) > 1 {
             return Ok(false);
         }
 
@@ -1026,6 +1030,10 @@ impl Scanner {
     }
 
     /// Search each key separately, retaining query indices for the shared merge.
+    ///
+    /// With `dedup_fetch`, each key's results are reduced to that many
+    /// distinct rows before query indices are attached, so a row stored in
+    /// two SOAR partitions is returned once per key.
     async fn ann(
         &self,
         q: &Query,
@@ -1033,11 +1041,19 @@ impl Scanner {
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
         score_scale: f32,
+        dedup_fetch: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let dedup = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            match dedup_fetch {
+                Some(fetch) => Arc::new(crate::io::exec::knn::AnnDedupExec::new(plan, fetch)),
+                None => plan,
+            }
+        };
         if !self.is_batch_nearest {
-            return self
+            let ann = self
                 .single_ann(q, index_segments, filter_plan, overlay_block, score_scale)
-                .await;
+                .await?;
+            return Ok(dedup(ann));
         }
 
         let dim = q.key.len() / self.nearest_query_count;
@@ -1056,7 +1072,7 @@ impl Scanner {
                     score_scale,
                 )
                 .await?;
-            plans.push(Self::add_query_index_column(ann, i as i32)?);
+            plans.push(Self::add_query_index_column(dedup(ann), i as i32)?);
         }
         Ok(Arc::new(CoalescePartitionsExec::new(UnionExec::try_new(
             plans,
@@ -1876,6 +1892,7 @@ impl Scanner {
         index: &[IndexMetadata],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
+        row_copies: usize,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // we split the query procedure into two steps:
         // 1. collect the candidates by vector searching on each query vector
@@ -1893,6 +1910,9 @@ impl Scanner {
             .map(|query_vec| {
                 let mut new_query = q.clone();
                 new_query.key = query_vec;
+                // A SOAR index can return a token's row twice. The scorer keeps
+                // each row's best score, so copies only cost candidate slots.
+                new_query.k = q.k * row_copies;
                 // with XTR, we don't need to refine the result with original vectors,
                 // but here we really need to over-fetch the candidates to reach good enough recall.
                 // TODO: improve the recall with WARP, expose this parameter to the users.
@@ -1930,7 +1950,7 @@ impl Scanner {
             };
             let ann_node = Arc::new(
                 SortExec::new([sort_expr, sort_expr_row_id].into(), ann_node)
-                    .with_fetch(Some(q.k * over_fetch_factor as usize)),
+                    .with_fetch(Some(q.k * row_copies * over_fetch_factor as usize)),
             );
             let ann_node = scale_distance(ann_node, ann_score_scale)?;
             ann_nodes.push(ann_node);
@@ -2141,6 +2161,19 @@ impl Scanner {
     }
 }
 
+/// The most partitions one row can be stored in across `segments`: 2 when any
+/// segment was built with SOAR spilling, else 1.
+fn soar_row_copies(segments: &[IndexMetadata]) -> usize {
+    let spilled = segments.iter().any(|segment| {
+        segment
+            .index_details
+            .as_ref()
+            .and_then(|details| details.to_msg::<VectorIndexDetails>().ok())
+            .is_some_and(|details| details.soar_lambda.is_some())
+    });
+    if spilled { 2 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,17 +2251,4 @@ mod tests {
         // Planning must preserve the explicit scope used by unindexed-fragment fallback.
         assert_eq!(scanner.fragments.as_ref().unwrap().len(), selected.len());
     }
-}
-
-/// The most partitions one row can be stored in across `segments`: 2 when any
-/// segment was built with SOAR spilling, else 1.
-fn soar_row_copies(segments: &[IndexMetadata]) -> usize {
-    let spilled = segments.iter().any(|segment| {
-        segment
-            .index_details
-            .as_ref()
-            .and_then(|details| details.to_msg::<VectorIndexDetails>().ok())
-            .is_some_and(|details| details.soar_lambda.is_some())
-    });
-    if spilled { 2 } else { 1 }
 }
